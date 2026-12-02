@@ -19,9 +19,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
-	"strings"
 	"time"
 
+	"github.com/virtual-kubelet/virtual-kubelet/errdefs"
 	"github.com/virtual-kubelet/virtual-kubelet/internal/queue"
 
 	"github.com/google/go-cmp/cmp"
@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	corev1apply "k8s.io/client-go/applyconfigurations/core/v1"
 	"k8s.io/client-go/tools/cache"
@@ -62,6 +63,19 @@ func addPodAttributes(ctx context.Context, span trace.Span, pod *corev1.Pod) con
 	})
 }
 
+func (pc *PodController) getPodByUID(ctx context.Context, namespace, name string, uid types.UID) (*corev1.Pod, error) {
+	pod, err := pc.podsLister.Pods(namespace).Get(name)
+	switch {
+	case errors.IsNotFound(err):
+		return nil, errdefs.NotFoundf("pod %q not found: %w", objectName(namespace, name), err)
+	case err != nil:
+		return nil, err
+	case pod.UID != uid:
+		return nil, errdefs.NotFoundf("pod %q UID does not match (expected %q, got %q)", objectName(namespace, name), uid, pod.UID)
+	}
+	return pod, nil
+}
+
 func (pc *PodController) createOrUpdatePod(ctx context.Context, pod *corev1.Pod) error {
 
 	ctx, span := trace.StartSpan(ctx, "createOrUpdatePod")
@@ -89,7 +103,7 @@ func (pc *PodController) createOrUpdatePod(ctx context.Context, pod *corev1.Pod)
 	// Check if the pod is already known by the provider.
 	// NOTE: Some providers return a non-nil error in their GetPod implementation when the pod is not found while some other don't.
 	// Hence, we ignore the error and just act upon the pod if it is non-nil (meaning that the provider still knows about the pod).
-	if podFromProvider, _ := pc.provider.GetPod(ctx, pod.Namespace, pod.Name); podFromProvider != nil {
+	if podFromProvider, _ := pc.provider.GetPodByUID(ctx, pod.Namespace, pod.Name, pod.UID); podFromProvider != nil {
 		podsEqualForProvider := podsEqual
 		if !pc.skipDownwardAPIResolution {
 			podsEqualForProvider = podsEqualWithResolvedEnvs
@@ -344,10 +358,7 @@ func (pc *PodController) updatePodStatus(ctx context.Context, podFromKubernetes 
 // lastPodStatusFromProvider returns a copy of the status the provider last reported for pod, or nil if it has not
 // reported one.
 func (pc *PodController) lastPodStatusFromProvider(pod *corev1.Pod) *corev1.PodStatus {
-	key, err := cache.MetaNamespaceKeyFunc(pod)
-	if err != nil {
-		return nil
-	}
+	key := newPodUIDKey(pod).String()
 	obj, ok := pc.knownPods.Load(key)
 	if !ok {
 		return nil
@@ -392,16 +403,16 @@ func (pc *PodController) enqueuePodStatusUpdate(ctx context.Context, pod *corev1
 
 	// TODO (Sargun): Make this asynchronousish. Right now, if we are not cache synced, and we receive notifications
 	// from the provider for pods that do not exist yet in our known pods map, we can get into an awkward situation.
-	key, err := cache.MetaNamespaceKeyFunc(pod)
-	if err != nil {
+	if _, err := cache.MetaNamespaceKeyFunc(pod); err != nil {
 		log.G(ctx).WithError(err).Error("Error getting pod meta namespace key")
 		span.SetStatus(err)
 		return
 	}
+	key := newPodUIDKey(pod).String()
 	ctx = span.WithField(ctx, "key", key)
 
 	var obj any
-	err = wait.PollUntilContextCancel(ctx, notificationRetryPeriod, true, func(ctx context.Context) (bool, error) {
+	err := wait.PollUntilContextCancel(ctx, notificationRetryPeriod, true, func(ctx context.Context) (bool, error) {
 		var ok bool
 		obj, ok = pc.knownPods.Load(key)
 		if ok {
@@ -418,7 +429,7 @@ func (pc *PodController) enqueuePodStatusUpdate(ctx context.Context, pod *corev1
 		// should happen, and the pod *actually* exists is the above -- where we haven't been able to finish sync
 		// before context times out.
 		// The other class of errors is non-transient
-		_, err = pc.podsLister.Pods(pod.Namespace).Get(pod.Name)
+		_, err := pc.getPodByUID(ctx, pod.Namespace, pod.Name, pod.UID)
 		if err != nil {
 			return false, err
 		}
@@ -430,7 +441,7 @@ func (pc *PodController) enqueuePodStatusUpdate(ctx context.Context, pod *corev1
 	})
 
 	if err != nil {
-		if errors.IsNotFound(err) {
+		if errdefs.IsNotFound(err) {
 			err = fmt.Errorf("pod %q not found in pod lister: %w", key, err)
 			log.G(ctx).WithError(err).Debug("not enqueuing pod status update")
 		} else {
@@ -466,14 +477,14 @@ func (pc *PodController) syncPodStatusFromProviderHandler(ctx context.Context, k
 		}
 	}()
 
-	namespace, name, err := cache.SplitMetaNamespaceKey(key)
+	podKey, err := parsePodUIDKey(key)
 	if err != nil {
 		return pkgerrors.Wrap(err, "error splitting cache key")
 	}
 
-	pod, err := pc.podsLister.Pods(namespace).Get(name)
+	pod, err := pc.getPodByUID(ctx, podKey.Namespace, podKey.Name, podKey.UID)
 	if err != nil {
-		if errors.IsNotFound(err) {
+		if errdefs.IsNotFound(err) {
 			log.G(ctx).WithError(err).Debug("Skipping pod status update for pod missing in Kubernetes")
 			return nil
 		}
@@ -487,8 +498,8 @@ func (pc *PodController) deletePodsFromKubernetesHandler(ctx context.Context, ke
 	ctx, span := trace.StartSpan(ctx, "deletePodsFromKubernetesHandler")
 	defer span.End()
 
-	uid, metaKey := getUIDAndMetaNamespaceKey(key)
-	namespace, name, err := cache.SplitMetaNamespaceKey(metaKey)
+	podKey, err := parsePodUIDKey(key)
+	namespace, name, uid := podKey.Namespace, podKey.Name, podKey.UID
 	ctx = span.WithFields(ctx, log.Fields{
 		"namespace": namespace,
 		"name":      name,
@@ -504,23 +515,19 @@ func (pc *PodController) deletePodsFromKubernetesHandler(ctx context.Context, ke
 	defer func() {
 		if retErr == nil {
 			if w, ok := pc.provider.(syncWrapper); ok {
-				w._deletePodKey(ctx, metaKey)
+				w._deletePodKey(ctx, key)
 			}
 		}
 	}()
 
 	// If the pod has been deleted from API server, we don't need to do anything.
-	k8sPod, err := pc.podsLister.Pods(namespace).Get(name)
-	if errors.IsNotFound(err) {
+	k8sPod, err := pc.getPodByUID(ctx, namespace, name, uid)
+	if errdefs.IsNotFound(err) {
 		return nil
 	}
 	if err != nil {
 		span.SetStatus(err)
 		return err
-	}
-	if string(k8sPod.UID) != uid {
-		log.G(ctx).WithField("k8sPodUID", k8sPod.UID).WithField("uid", uid).Warn("Not deleting pod because remote pod has different UID")
-		return nil
 	}
 	if running(&k8sPod.Status) {
 		log.G(ctx).Error("Force deleting pod in running state")
@@ -529,7 +536,7 @@ func (pc *PodController) deletePodsFromKubernetesHandler(ctx context.Context, ke
 	// We don't check with the provider before doing this delete. At this point, even if an outstanding pod status update
 	// was in progress,
 	deleteOptions := metav1.NewDeleteOptions(0)
-	deleteOptions.Preconditions = metav1.NewUIDPreconditions(uid)
+	deleteOptions.Preconditions = metav1.NewUIDPreconditions(string(uid))
 	err = pc.client.Pods(namespace).Delete(ctx, name, *deleteOptions)
 	if errors.IsNotFound(err) {
 		log.G(ctx).Warnf("Not deleting pod because %v", err)
@@ -544,11 +551,4 @@ func (pc *PodController) deletePodsFromKubernetesHandler(ctx context.Context, ke
 		return err
 	}
 	return nil
-}
-
-func getUIDAndMetaNamespaceKey(key string) (string, string) {
-	idx := strings.LastIndex(key, "/")
-	uid := key[idx+1:]
-	metaKey := key[:idx]
-	return uid, metaKey
 }

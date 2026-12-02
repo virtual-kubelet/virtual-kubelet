@@ -38,23 +38,13 @@ import (
 	"k8s.io/client-go/util/workqueue"
 )
 
-// PodLifecycleHandler defines the interface used by the PodController to react
-// to new and changed pods scheduled to the node that is being managed.
+// PodLifecycleHandler defines the interface used by PodController to react to
+// new and changed pods scheduled to the node that is being managed.
 //
-// Errors produced by these methods should implement an interface from
-// github.com/virtual-kubelet/virtual-kubelet/errdefs package in order for the
-// core logic to be able to understand the type of failure.
+// Errors produced by these methods should implement an interface from the
+// errdefs package so the controller can understand the type of failure.
 type PodLifecycleHandler interface {
-	// CreatePod takes a Kubernetes Pod and deploys it within the provider.
-	CreatePod(ctx context.Context, pod *corev1.Pod) error
-
-	// UpdatePod takes a Kubernetes Pod and updates it within the provider.
-	UpdatePod(ctx context.Context, pod *corev1.Pod) error
-
-	// DeletePod takes a Kubernetes Pod and deletes it from the provider. Once a pod is deleted, the provider is
-	// expected to call the NotifyPods callback with a terminal pod status where all the containers are in a terminal
-	// state, as well as the pod. DeletePod may be called multiple times for the same pod.
-	DeletePod(ctx context.Context, pod *corev1.Pod) error
+	podLifecycleHandler
 
 	// GetPod retrieves a pod by name from the provider (can be cached).
 	// The Pod returned is expected to be immutable, and may be accessed
@@ -63,16 +53,7 @@ type PodLifecycleHandler interface {
 	GetPod(ctx context.Context, namespace, name string) (*corev1.Pod, error)
 
 	// GetPodStatus retrieves the status of a pod by name from the provider.
-	// The PodStatus returned is expected to be immutable, and may be accessed
-	// concurrently outside of the calling goroutine. Therefore it is recommended
-	// to return a version after DeepCopy.
 	GetPodStatus(ctx context.Context, namespace, name string) (*corev1.PodStatus, error)
-
-	// GetPods retrieves a list of all pods running on the provider (can be cached).
-	// The Pods returned are expected to be immutable, and may be accessed
-	// concurrently outside of the calling goroutine. Therefore it is recommended
-	// to return a version after DeepCopy.
-	GetPods(context.Context) ([]*corev1.Pod, error)
 }
 
 // PodNotifier is used as an extension to PodLifecycleHandler to support async updates of pod statuses.
@@ -97,7 +78,7 @@ type PodEventFilterFunc func(context.Context, *corev1.Pod) bool
 
 // PodController is the controller implementation for Pod resources.
 type PodController struct {
-	provider PodLifecycleHandler
+	provider PodUIDLifecycleHandler
 
 	// podsInformer is an informer for Pod resources.
 	podsInformer corev1informers.PodInformer
@@ -119,8 +100,7 @@ type PodController struct {
 
 	syncPodStatusFromProvider *queue.Queue
 
-	// From the time of creation, to termination the knownPods map will contain the pods key
-	// (derived from Kubernetes' cache library) -> a *knownPod struct.
+	// From creation to termination, knownPods is keyed by namespace/name/UID.
 	knownPods sync.Map
 
 	podEventFilterFunc PodEventFilterFunc
@@ -260,11 +240,18 @@ func NewPodController(cfg PodControllerConfig) (*PodController, error) {
 		return nil, pkgerrors.Wrap(err, "could not create resource manager")
 	}
 
+	var provider PodUIDLifecycleHandler
+	if p, ok := cfg.Provider.(PodUIDLifecycleHandler); ok {
+		provider = p
+	} else {
+		provider = &uidProviderWrapper{PodLifecycleHandler: cfg.Provider}
+	}
+
 	pc := &PodController{
 		client:                    cfg.PodClient,
 		podsInformer:              cfg.PodInformer,
 		podsLister:                cfg.PodInformer.Lister(),
-		provider:                  cfg.Provider,
+		provider:                  provider,
 		resourceManager:           rm,
 		ready:                     make(chan struct{}),
 		done:                      make(chan struct{}),
@@ -282,7 +269,7 @@ func NewPodController(cfg PodControllerConfig) (*PodController, error) {
 }
 
 type asyncProvider interface {
-	PodLifecycleHandler
+	PodUIDLifecycleHandler
 	PodNotifier
 }
 
@@ -312,7 +299,7 @@ func (pc *PodController) Run(ctx context.Context, podSyncWorkers int) (retErr er
 	if p, ok := pc.provider.(asyncProvider); ok {
 		provider = p
 	} else {
-		wrapped := &syncProviderWrapper{PodLifecycleHandler: pc.provider, l: pc.podsLister}
+		wrapped := &syncProviderWrapper{PodUIDLifecycleHandler: pc.provider, l: pc.podsLister}
 		runProvider = wrapped.run
 		provider = wrapped
 		log.G(ctx).Debug("Wrapped non-async provider with async")
@@ -341,13 +328,11 @@ func (pc *PodController) Run(ctx context.Context, podSyncWorkers int) (retErr er
 			ctx, span := trace.StartSpan(ctx, "AddFunc")
 			defer span.End()
 
-			if key, err := cache.MetaNamespaceKeyFunc(pod); err != nil {
-				log.G(ctx).Error(err)
-			} else {
-				ctx = span.WithField(ctx, "key", key)
-				pc.knownPods.Store(key, &knownPod{})
-				pc.syncPodsFromKubernetes.Enqueue(ctx, key)
-			}
+			p := pod.(*corev1.Pod)
+			key := newPodUIDKey(p).String()
+			ctx = span.WithField(ctx, "key", key)
+			pc.knownPods.Store(key, &knownPod{})
+			pc.syncPodsFromKubernetes.Enqueue(ctx, key)
 		},
 		UpdateFunc: func(oldObj, newObj any) {
 			ctx, cancel := context.WithCancel(ctx)
@@ -360,37 +345,34 @@ func (pc *PodController) Run(ctx context.Context, podSyncWorkers int) (retErr er
 			newPod := newObj.(*corev1.Pod)
 
 			// At this point we know that something in .metadata or .spec has changed, so we must proceed to sync the pod.
-			if key, err := cache.MetaNamespaceKeyFunc(newPod); err != nil {
-				log.G(ctx).Error(err)
-			} else {
-				ctx = span.WithField(ctx, "key", key)
-				obj, ok := pc.knownPods.Load(key)
-				if !ok {
-					// Pods are only ever *added* to knownPods in the above AddFunc, and removed
-					// in the below *DeleteFunc*
-					panic("Pod not found in known pods. This should never happen.")
-				}
+			key := newPodUIDKey(newPod).String()
+			ctx = span.WithField(ctx, "key", key)
+			obj, ok := pc.knownPods.Load(key)
+			if !ok {
+				// Pods are only ever *added* to knownPods in the above AddFunc, and removed
+				// in the below *DeleteFunc*
+				panic("Pod not found in known pods. This should never happen.")
+			}
 
-				kPod := obj.(*knownPod)
-				kPod.Lock()
-				if kPod.lastPodStatusUpdateSkipped &&
-					(!cmp.Equal(newPod.Status, kPod.lastPodStatusReceivedFromProvider.Status) ||
-						!cmp.Equal(newPod.Annotations, kPod.lastPodStatusReceivedFromProvider.Annotations) ||
-						!cmp.Equal(newPod.Labels, kPod.lastPodStatusReceivedFromProvider.Labels) ||
-						!cmp.Equal(newPod.Finalizers, kPod.lastPodStatusReceivedFromProvider.Finalizers)) {
-					// The last pod from the provider -> kube api server was skipped, but we see they no longer match.
-					// This means that the pod in API server was changed by someone else [this can be okay], but we skipped
-					// a status update on our side because we compared the status received from the provider to the status
-					// received from the k8s api server based on outdated information.
-					pc.syncPodStatusFromProvider.Enqueue(ctx, key)
-					// Reset this to avoid re-adding it continuously
-					kPod.lastPodStatusUpdateSkipped = false
-				}
-				kPod.Unlock()
+			kPod := obj.(*knownPod)
+			kPod.Lock()
+			if kPod.lastPodStatusUpdateSkipped &&
+				(!cmp.Equal(newPod.Status, kPod.lastPodStatusReceivedFromProvider.Status) ||
+					!cmp.Equal(newPod.Annotations, kPod.lastPodStatusReceivedFromProvider.Annotations) ||
+					!cmp.Equal(newPod.Labels, kPod.lastPodStatusReceivedFromProvider.Labels) ||
+					!cmp.Equal(newPod.Finalizers, kPod.lastPodStatusReceivedFromProvider.Finalizers)) {
+				// The last pod from the provider -> kube api server was skipped, but we see they no longer match.
+				// This means that the pod in API server was changed by someone else [this can be okay], but we skipped
+				// a status update on our side because we compared the status received from the provider to the status
+				// received from the k8s api server based on outdated information.
+				pc.syncPodStatusFromProvider.Enqueue(ctx, key)
+				// Reset this to avoid re-adding it continuously
+				kPod.lastPodStatusUpdateSkipped = false
+			}
+			kPod.Unlock()
 
-				if podShouldEnqueue(oldPod, newPod) {
-					pc.syncPodsFromKubernetes.Enqueue(ctx, key)
-				}
+			if podShouldEnqueue(oldPod, newPod) {
+				pc.syncPodsFromKubernetes.Enqueue(ctx, key)
 			}
 		},
 		DeleteFunc: func(pod any) {
@@ -399,20 +381,26 @@ func (pc *PodController) Run(ctx context.Context, podSyncWorkers int) (retErr er
 			ctx, span := trace.StartSpan(ctx, "DeleteFunc")
 			defer span.End()
 
-			if key, err := cache.DeletionHandlingMetaNamespaceKeyFunc(pod); err != nil {
-				log.G(ctx).Error(err)
-			} else {
-				k8sPod, ok := pod.(*corev1.Pod)
+			k8sPod, ok := pod.(*corev1.Pod)
+			if !ok {
+				switch tombstone := pod.(type) {
+				case cache.DeletedFinalStateUnknown:
+					k8sPod, ok = tombstone.Obj.(*corev1.Pod)
+				case *cache.DeletedFinalStateUnknown:
+					if tombstone != nil {
+						k8sPod, ok = tombstone.Obj.(*corev1.Pod)
+					}
+				}
 				if !ok {
 					return
 				}
-				ctx = span.WithField(ctx, "key", key)
-				pc.knownPods.Delete(key)
-				pc.syncPodsFromKubernetes.Enqueue(ctx, key)
-				// If this pod was in the deletion queue, forget about it
-				key = fmt.Sprintf("%v/%v", key, k8sPod.UID)
-				pc.deletePodsFromKubernetes.Forget(ctx, key)
 			}
+			key := newPodUIDKey(k8sPod).String()
+			ctx = span.WithField(ctx, "key", key)
+			pc.knownPods.Delete(key)
+			pc.syncPodsFromKubernetes.Enqueue(ctx, key)
+			// If this pod was in the deletion queue, forget about it.
+			pc.deletePodsFromKubernetes.Forget(ctx, key)
 		},
 	}
 
@@ -534,18 +522,17 @@ func (pc *PodController) syncPodFromKubernetesHandler(ctx context.Context, key s
 	ctx = span.WithField(ctx, "key", key)
 	log.G(ctx).WithField("key", key).Debug("sync handled")
 
-	// Convert the namespace/name string into a distinct namespace and name.
-	namespace, name, err := cache.SplitMetaNamespaceKey(key)
+	podKey, err := parsePodUIDKey(key)
 	if err != nil {
 		// Log the error as a warning, but do not requeue the key as it is invalid.
 		log.G(ctx).Warn(pkgerrors.Wrapf(err, "invalid resource key: %q", key))
 		return nil
 	}
 
-	// Get the Pod resource with this namespace/name.
-	pod, err := pc.podsLister.Pods(namespace).Get(name)
+	// Get the Pod resource with this namespace/name/UID.
+	pod, err := pc.getPodByUID(ctx, podKey.Namespace, podKey.Name, podKey.UID)
 	if err != nil {
-		if !errors.IsNotFound(err) {
+		if !errdefs.IsNotFound(err) {
 			// We've failed to fetch the pod from the lister, but the error is not a 404.
 			// Hence, we add the key back to the work queue so we can retry processing it later.
 			err := pkgerrors.Wrapf(err, "failed to fetch pod with key %q from lister", key)
@@ -553,7 +540,7 @@ func (pc *PodController) syncPodFromKubernetesHandler(ctx context.Context, key s
 			return err
 		}
 
-		pod, err = pc.provider.GetPod(ctx, namespace, name)
+		pod, err = pc.provider.GetPodByUID(ctx, podKey.Namespace, podKey.Name, podKey.UID)
 		if err != nil && !errdefs.IsNotFound(err) {
 			err = pkgerrors.Wrapf(err, "failed to fetch pod with key %q from provider", key)
 			span.SetStatus(err)
@@ -568,7 +555,7 @@ func (pc *PodController) syncPodFromKubernetesHandler(ctx context.Context, key s
 			return nil
 		}
 		if err != nil {
-			err = pkgerrors.Wrapf(err, "failed to delete pod %q in the provider", loggablePodNameFromCoordinates(namespace, name))
+			err = pkgerrors.Wrapf(err, "failed to delete pod %q in the provider", loggablePodNameFromCoordinates(podKey.Namespace, podKey.Name))
 			span.SetStatus(err)
 		}
 		return err
@@ -591,7 +578,6 @@ func (pc *PodController) syncPodInProvider(ctx context.Context, pod *corev1.Pod,
 	// more context is here: https://github.com/virtual-kubelet/virtual-kubelet/pull/760
 	if pod.DeletionTimestamp != nil && !running(&pod.Status) {
 		log.G(ctx).Debug("Force deleting pod from API Server as it is no longer running")
-		key = fmt.Sprintf("%v/%v", key, pod.UID)
 		pc.deletePodsFromKubernetes.EnqueueWithoutRateLimit(ctx, key)
 		return nil
 	}
@@ -628,7 +614,6 @@ func (pc *PodController) syncPodInProvider(ctx context.Context, pod *corev1.Pod,
 			return err
 		}
 
-		key = fmt.Sprintf("%v/%v", key, pod.UID)
 		pc.deletePodsFromKubernetes.EnqueueWithoutRateLimitWithDelay(ctx, key, time.Second*time.Duration(*pod.DeletionGracePeriodSeconds))
 		return nil
 	}
@@ -668,7 +653,8 @@ func (pc *PodController) deleteDanglingPods(ctx context.Context, threadiness int
 	// Iterate over the pods known to the provider, marking for deletion those that don't exist in Kubernetes.
 	// Take on this opportunity to populate the list of key that correspond to pods known to the provider.
 	for _, pp := range pps {
-		if _, err := pc.podsLister.Pods(pp.Namespace).Get(pp.Name); err != nil {
+		pod, err := pc.podsLister.Pods(pp.Namespace).Get(pp.Name)
+		if err != nil {
 			if errors.IsNotFound(err) {
 				// The current pod does not exist in Kubernetes, so we mark it for deletion.
 				ptd = append(ptd, pp)
@@ -679,6 +665,9 @@ func (pc *PodController) deleteDanglingPods(ctx context.Context, threadiness int
 			span.SetStatus(err)
 			log.G(ctx).Error(err)
 			return
+		}
+		if pp.UID != "" && pp.UID != pod.UID {
+			ptd = append(ptd, pp)
 		}
 	}
 
