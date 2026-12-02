@@ -16,6 +16,7 @@ package node
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"reflect"
 	"sync"
@@ -66,6 +67,25 @@ type getPodResultProvider struct {
 	PodLifecycleHandler
 	pod *corev1.Pod
 	err error
+}
+
+type deletionUIDProvider struct {
+	PodUIDLifecycleHandler
+	pod       *corev1.Pod
+	getErr    error
+	deleteErr error
+	lookups   []podUIDKey
+	deleted   []*corev1.Pod
+}
+
+func (p *deletionUIDProvider) GetPodByUID(_ context.Context, namespace, name string, uid types.UID) (*corev1.Pod, error) {
+	p.lookups = append(p.lookups, podUIDKey{Namespace: namespace, Name: name, UID: uid})
+	return p.pod, p.getErr
+}
+
+func (p *deletionUIDProvider) DeletePod(_ context.Context, pod *corev1.Pod) error {
+	p.deleted = append(p.deleted, pod)
+	return p.deleteErr
 }
 
 var _ PodUIDLifecycleHandler = (*uidMockProvider)(nil)
@@ -1203,6 +1223,75 @@ func TestReCreatePodRace(t *testing.T) {
 		t.Fatal("Desired pod not exist")
 	}
 	t.Log("pod uid conflict test success")
+}
+
+func TestDeleteRecreatedPodCleansUpOldUID(t *testing.T) {
+	ctx := context.Background()
+	oldPod := &corev1.Pod{ObjectMeta: v1.ObjectMeta{Namespace: "default", Name: "nginx", UID: "old"}}
+	newPod := oldPod.DeepCopy()
+	newPod.UID = "new"
+	key := newPodUIDKey(oldPod).String()
+	lookupErr := fmt.Errorf("lookup failed")
+	deleteErr := fmt.Errorf("delete failed")
+	notFound := errdefs.NotFoundf("pod not found")
+
+	for _, tt := range []struct {
+		name        string
+		legacy      bool
+		missing     bool
+		sync        bool
+		pod         *corev1.Pod
+		getErr      error
+		deleteErr   error
+		wantErr     error
+		wantLookups int
+		wantDeletes int
+	}{
+		{name: "delete old incarnation", pod: oldPod, wantLookups: 1, wantDeletes: 1},
+		{name: "delete via synchronous wrapper", sync: true, pod: oldPod, wantLookups: 1, wantDeletes: 1},
+		{name: "synchronous wrapper delete error", sync: true, pod: oldPod, deleteErr: deleteErr, wantErr: deleteErr, wantLookups: 1, wantDeletes: 1},
+		{name: "legacy provider", legacy: true},
+		{name: "missing kubernetes pod", missing: true},
+		{name: "lookup not found", getErr: notFound, wantLookups: 1},
+		{name: "lookup nil", wantLookups: 1},
+		{name: "lookup error", pod: oldPod, getErr: lookupErr, wantErr: lookupErr, wantLookups: 1},
+		{name: "delete not found", pod: oldPod, deleteErr: notFound, wantLookups: 1, wantDeletes: 1},
+		{name: "delete error", pod: oldPod, deleteErr: deleteErr, wantErr: deleteErr, wantLookups: 1, wantDeletes: 1},
+		{name: "provider returns replacement", pod: newPod, wantLookups: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			provider := &deletionUIDProvider{pod: tt.pod, getErr: tt.getErr, deleteErr: tt.deleteErr}
+			c := newTestController(func(cfg *PodControllerConfig) {
+				if !tt.legacy {
+					cfg.Provider = UIDBasedProvider(provider)
+				}
+			})
+			if !tt.missing {
+				assert.NilError(t, c.podsInformer.Informer().GetStore().Add(newPod))
+			}
+			if tt.sync {
+				c.provider = &syncProviderWrapper{PodUIDLifecycleHandler: c.provider, notify: func(*corev1.Pod) {}}
+			}
+
+			err := c.deletePodsFromKubernetesHandler(ctx, key)
+			if tt.name == "provider returns replacement" {
+				assert.Assert(t, err != nil)
+			} else if tt.wantErr != nil {
+				assert.Assert(t, stderrors.Is(err, tt.wantErr), "got error %v", err)
+			} else {
+				assert.NilError(t, err)
+			}
+			assert.Equal(t, len(provider.lookups), tt.wantLookups)
+			if tt.wantLookups > 0 {
+				assert.DeepEqual(t, provider.lookups[0], newPodUIDKey(oldPod))
+			}
+			assert.Equal(t, len(provider.deleted), tt.wantDeletes)
+			if tt.wantDeletes > 0 {
+				assert.DeepEqual(t, provider.deleted[0], oldPod)
+			}
+			assert.Equal(t, len(c.client.Actions()), 0)
+		})
+	}
 }
 
 func TestUpdatePodStatusWithNilProviderStatus(t *testing.T) {
