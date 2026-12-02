@@ -18,9 +18,11 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/virtual-kubelet/virtual-kubelet/errdefs"
 	"golang.org/x/time/rate"
 	"gotest.tools/assert"
 	is "gotest.tools/assert/cmp"
@@ -29,6 +31,7 @@ import (
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	kubeinformers "k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
@@ -42,6 +45,69 @@ type TestController struct {
 	*PodController
 	mock   *mockProviderAsync
 	client *fake.Clientset
+}
+
+type uidMockProvider struct {
+	*mockProviderAsync
+	getPodUID       types.UID
+	getPodStatusUID types.UID
+}
+
+type blockingLegacyProvider struct {
+	*mockProviderAsync
+	getStarted chan struct{}
+	releaseGet chan struct{}
+	secondGet  chan struct{}
+	mu         sync.Mutex
+	getCount   int
+}
+
+type getPodResultProvider struct {
+	PodLifecycleHandler
+	pod *corev1.Pod
+	err error
+}
+
+var _ PodUIDLifecycleHandler = (*uidMockProvider)(nil)
+
+func (p *blockingLegacyProvider) GetPod(ctx context.Context, namespace, name string) (*corev1.Pod, error) {
+	p.mu.Lock()
+	p.getCount++
+	call := p.getCount
+	p.mu.Unlock()
+
+	if call == 1 {
+		close(p.getStarted)
+		<-p.releaseGet
+	} else {
+		p.secondGet <- struct{}{}
+	}
+	return p.mockProvider.GetPod(ctx, namespace, name)
+}
+
+func (p *getPodResultProvider) GetPod(context.Context, string, string) (*corev1.Pod, error) {
+	return p.pod, p.err
+}
+
+func (p *uidMockProvider) GetPodByUID(ctx context.Context, namespace, name string, uid types.UID) (*corev1.Pod, error) {
+	p.getPodUID = uid
+	pod, err := p.GetPod(ctx, namespace, name)
+	if err != nil {
+		return nil, err
+	}
+	if pod.UID != uid {
+		return nil, errdefs.NotFoundf("pod %q with UID %q not found", name, uid)
+	}
+	return pod, nil
+}
+
+func (p *uidMockProvider) GetPodStatusByUID(ctx context.Context, namespace, name string, uid types.UID) (*corev1.PodStatus, error) {
+	p.getPodStatusUID = uid
+	pod, err := p.GetPodByUID(ctx, namespace, name, uid)
+	if err != nil {
+		return nil, err
+	}
+	return pod.Status.DeepCopy(), nil
 }
 
 func newTestController(opts ...func(*PodControllerConfig)) *TestController {
@@ -89,6 +155,13 @@ func newTestController(opts ...func(*PodControllerConfig)) *TestController {
 		PodController: podController,
 		mock:          p,
 		client:        fk8s,
+	}
+}
+
+func withUIDMockProvider(provider **uidMockProvider) func(*PodControllerConfig) {
+	return func(cfg *PodControllerConfig) {
+		*provider = &uidMockProvider{mockProviderAsync: cfg.Provider.(*mockProviderAsync)}
+		cfg.Provider = UIDBasedProvider(*provider)
 	}
 }
 
@@ -287,6 +360,354 @@ func TestPodCreateNewPod(t *testing.T) {
 	assert.Check(t, is.Equal(svr.mock.updates.read(), 0))
 }
 
+func TestPodCreateNewPodWithDifferentUID(t *testing.T) {
+	var provider *uidMockProvider
+	svr := newTestController(withUIDMockProvider(&provider))
+
+	oldPod := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Namespace: "default", Name: "nginx", UID: "old-uid"},
+		Spec:       newPodSpec(),
+	}
+	key, err := buildKey(oldPod)
+	assert.NilError(t, err)
+	svr.mock.pods.Store(key, oldPod)
+
+	newPod := oldPod.DeepCopy()
+	newPod.UID = "new-uid"
+	assert.NilError(t, svr.createOrUpdatePod(context.Background(), newPod))
+
+	assert.Check(t, is.Equal(provider.getPodUID, newPod.UID))
+	assert.Check(t, is.Equal(svr.mock.creates.read(), 1))
+	assert.Check(t, is.Equal(svr.mock.updates.read(), 0))
+	stored, ok := svr.mock.pods.Load(key)
+	assert.Assert(t, ok)
+	assert.Check(t, is.Equal(stored.(*corev1.Pod).UID, newPod.UID))
+}
+
+func TestUIDProviderAsyncStatusNotification(t *testing.T) {
+	var provider *uidMockProvider
+	c := newTestController(withUIDMockProvider(&provider))
+	ctx := context.Background()
+
+	pod := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Namespace: "default", Name: "nginx", UID: "pod-uid"},
+		Spec:       newPodSpec(),
+	}
+	key := newPodUIDKey(pod).String()
+	c.knownPods.Store(key, &knownPod{})
+
+	assert.NilError(t, c.podsInformer.Informer().GetStore().Add(pod))
+	if _, ok := c.provider.(asyncProvider); !ok {
+		t.Fatal("UID-aware notifier provider was wrapped as a synchronous provider")
+	}
+
+	provider.NotifyPods(ctx, func(pod *corev1.Pod) {
+		c.enqueuePodStatusUpdate(ctx, pod.DeepCopy())
+	})
+	updated := pod.DeepCopy()
+	updated.Status.Phase = corev1.PodRunning
+	provider.notifier(updated)
+
+	obj, ok := c.knownPods.Load(key)
+	assert.Assert(t, ok)
+	known := obj.(*knownPod)
+	known.Lock()
+	assert.Check(t, is.Equal(known.lastPodStatusReceivedFromProvider.Status.Phase, corev1.PodRunning))
+	known.Unlock()
+	assert.Check(t, is.Equal(c.SyncPodStatusFromProviderQueueLen(), 1))
+}
+
+func TestStaleUIDPodEventsDoNotDeleteOrUpdateRecreatedPod(t *testing.T) {
+	var provider *uidMockProvider
+	c := newTestController(withUIDMockProvider(&provider))
+	ctx := context.Background()
+
+	currentPod := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Namespace: "default", Name: "nginx", UID: "current-uid"},
+		Spec:       newPodSpec(),
+	}
+	key, err := buildKey(currentPod)
+	assert.NilError(t, err)
+	c.mock.pods.Store(key, currentPod)
+	assert.NilError(t, c.podsInformer.Informer().GetStore().Add(currentPod))
+
+	staleKey := newPodUIDKey(currentPod)
+	staleKey.UID = "stale-uid"
+	c.knownPods.Store(staleKey.String(), &knownPod{})
+	provider.NotifyPods(ctx, func(pod *corev1.Pod) {
+		c.enqueuePodStatusUpdate(ctx, pod.DeepCopy())
+	})
+	stalePod := currentPod.DeepCopy()
+	stalePod.UID = staleKey.UID
+	provider.notifier(stalePod)
+	assert.Check(t, is.Equal(c.SyncPodStatusFromProviderQueueLen(), 1))
+
+	if err := c.syncPodFromKubernetesHandler(ctx, staleKey.String()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.syncPodStatusFromProviderHandler(ctx, staleKey.String()); err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Check(t, is.Equal(c.mock.deletes.read(), 0))
+	assert.Check(t, is.Equal(provider.getPodUID, types.UID("")))
+	assert.Check(t, is.Len(c.client.Actions(), 0))
+	stored, ok := c.mock.pods.Load(key)
+	assert.Assert(t, ok)
+	assert.Check(t, is.Equal(stored.(*corev1.Pod).UID, currentPod.UID))
+}
+
+func TestLegacyProviderDoesNotDeleteRecreatedPodFromStaleUIDEvent(t *testing.T) {
+	c := newTestController()
+	ctx := context.Background()
+
+	currentPod := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Namespace: "default", Name: "nginx", UID: "current-uid"},
+		Spec:       newPodSpec(),
+	}
+	key, err := buildKey(currentPod)
+	assert.NilError(t, err)
+	providerPod := currentPod.DeepCopy()
+	providerPod.UID = ""
+	c.mock.pods.Store(key, providerPod)
+	assert.NilError(t, c.podsInformer.Informer().GetStore().Add(currentPod))
+
+	staleKey := newPodUIDKey(currentPod)
+	staleKey.UID = "stale-uid"
+	if err := c.syncPodFromKubernetesHandler(ctx, staleKey.String()); err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Check(t, is.Equal(c.mock.deletes.read(), 0))
+	stored, ok := c.mock.pods.Load(key)
+	assert.Assert(t, ok)
+	assert.Check(t, is.Equal(stored.(*corev1.Pod).UID, types.UID("")))
+}
+
+func TestLegacyProviderSerializesSameNameReconciliations(t *testing.T) {
+	var provider *blockingLegacyProvider
+	c := newTestController(func(cfg *PodControllerConfig) {
+		provider = &blockingLegacyProvider{
+			mockProviderAsync: cfg.Provider.(*mockProviderAsync),
+			getStarted:        make(chan struct{}),
+			releaseGet:        make(chan struct{}),
+			secondGet:         make(chan struct{}, 1),
+		}
+		cfg.Provider = provider
+	})
+	ctx := context.Background()
+	defer func() {
+		select {
+		case <-provider.releaseGet:
+		default:
+			close(provider.releaseGet)
+		}
+	}()
+
+	oldPod := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Namespace: "default", Name: "nginx", UID: "old-uid"},
+		Spec:       newPodSpec(),
+	}
+	providerPod := oldPod.DeepCopy()
+	providerPod.Spec.Containers[0].Image = "provider-image"
+	key, err := buildKey(oldPod)
+	assert.NilError(t, err)
+	c.mock.pods.Store(key, providerPod)
+	assert.NilError(t, c.podsInformer.Informer().GetStore().Add(oldPod))
+	c.knownPods.Store(newPodUIDKey(oldPod).String(), &knownPod{})
+
+	oldDone := make(chan error, 1)
+	go func() {
+		oldDone <- c.syncPodFromKubernetesHandler(ctx, newPodUIDKey(oldPod).String())
+	}()
+	<-provider.getStarted
+
+	newPod := oldPod.DeepCopy()
+	newPod.UID = "new-uid"
+	newPod.Spec.Containers[0].Image = "new-image"
+	assert.NilError(t, c.podsInformer.Informer().GetStore().Update(newPod))
+	c.knownPods.Store(newPodUIDKey(newPod).String(), &knownPod{})
+
+	newDone := make(chan error, 1)
+	go func() {
+		newDone <- c.syncPodFromKubernetesHandler(ctx, newPodUIDKey(newPod).String())
+	}()
+	select {
+	case <-provider.secondGet:
+		t.Fatal("same-name provider lookup was not serialized")
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	close(provider.releaseGet)
+	assert.NilError(t, <-oldDone)
+	assert.NilError(t, <-newDone)
+
+	stored, ok := c.mock.pods.Load(key)
+	assert.Assert(t, ok)
+	assert.Check(t, is.Equal(stored.(*corev1.Pod).UID, newPod.UID))
+}
+
+func TestLegacyProviderUIDLookupValidatesPodReturnedWithError(t *testing.T) {
+	lookupErr := fmt.Errorf("lookup failed")
+	mismatch := &corev1.Pod{ObjectMeta: v1.ObjectMeta{UID: "different-uid"}}
+	matching := &corev1.Pod{ObjectMeta: v1.ObjectMeta{UID: "expected-uid"}}
+
+	for _, tt := range []struct {
+		name         string
+		pod          *corev1.Pod
+		wantPod      *corev1.Pod
+		wantErr      error
+		wantNotFound bool
+	}{
+		{name: "mismatched UID", pod: mismatch, wantNotFound: true},
+		{name: "matching UID", pod: matching, wantPod: matching, wantErr: lookupErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			provider := &uidProviderWrapper{PodLifecycleHandler: &getPodResultProvider{pod: tt.pod, err: lookupErr}}
+			gotPod, gotErr := provider.GetPodByUID(context.Background(), "default", "nginx", "expected-uid")
+			assert.Check(t, is.Equal(gotPod, tt.wantPod))
+			if tt.wantNotFound {
+				assert.Assert(t, errdefs.IsNotFound(gotErr))
+			} else {
+				assert.Check(t, is.Equal(gotErr, tt.wantErr))
+			}
+		})
+	}
+}
+
+func TestPodUpdateTreatsUIDChangeAsDeleteAndAdd(t *testing.T) {
+	c := newTestController()
+	oldPod := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Namespace: "default", Name: "nginx", UID: "old-uid"},
+	}
+	newPod := oldPod.DeepCopy()
+	newPod.UID = "new-uid"
+	oldKey := newPodUIDKey(oldPod).String()
+	newKey := newPodUIDKey(newPod).String()
+	c.knownPods.Store(oldKey, &knownPod{})
+
+	assert.Assert(t, c.handlePodUIDChange(context.Background(), oldPod, newPod))
+
+	_, oldKnown := c.knownPods.Load(oldKey)
+	_, newKnown := c.knownPods.Load(newKey)
+	assert.Check(t, !oldKnown)
+	assert.Check(t, newKnown)
+	assert.Check(t, is.Equal(c.SyncPodsFromKubernetesQueueUnprocessedLen(), 2))
+}
+
+func TestDeleteDanglingPodsRemovesRecreatedPodWithOldUID(t *testing.T) {
+	c := newTestController()
+	ctx := context.Background()
+
+	oldPod := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Namespace: "default", Name: "nginx", UID: "old-uid"},
+		Spec:       newPodSpec(),
+	}
+	key, err := buildKey(oldPod)
+	assert.NilError(t, err)
+	c.mock.pods.Store(key, oldPod)
+
+	currentPod := oldPod.DeepCopy()
+	currentPod.UID = "current-uid"
+	assert.NilError(t, c.podsInformer.Informer().GetStore().Add(currentPod))
+
+	c.deleteDanglingPods(ctx, 1)
+
+	assert.Check(t, is.Equal(c.mock.deletes.read(), 1))
+	_, exists := c.mock.pods.Load(key)
+	assert.Check(t, !exists)
+}
+
+func TestSyncProviderWrapperUsesUIDStatusLookup(t *testing.T) {
+	ctx := context.Background()
+	pod := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Namespace: "default", Name: "nginx", UID: "pod-uid"},
+		Spec:       newPodSpec(),
+	}
+	podInformer := kubeinformers.NewSharedInformerFactory(fake.NewClientset(), 0).Core().V1().Pods()
+	assert.NilError(t, podInformer.Informer().GetStore().Add(pod))
+	provider := &uidMockProvider{mockProviderAsync: newMockProvider()}
+	if err := provider.CreatePod(ctx, pod.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+
+	var notified *corev1.Pod
+	wrapper := &syncProviderWrapper{
+		PodUIDLifecycleHandler: provider,
+		l:                      podInformer.Lister(),
+		notify:                 func(pod *corev1.Pod) { notified = pod },
+	}
+	if err := wrapper.updatePodStatus(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	assert.Check(t, is.Equal(provider.getPodStatusUID, pod.UID))
+	assert.Assert(t, notified != nil)
+	assert.Check(t, is.Equal(notified.UID, pod.UID))
+}
+
+func TestLegacyProviderPreservesNotifier(t *testing.T) {
+	ctx := context.Background()
+	c := newTestController()
+	provider, ok := c.provider.(asyncProvider)
+	assert.Assert(t, ok, "legacy async provider must retain PodNotifier")
+
+	var notified *corev1.Pod
+	provider.NotifyPods(ctx, func(pod *corev1.Pod) { notified = pod })
+	pod := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Namespace: "default", Name: "nginx", UID: "pod-uid"},
+		Spec:       newPodSpec(),
+	}
+	assert.NilError(t, provider.CreatePod(ctx, pod.DeepCopy()))
+	assert.Assert(t, notified != nil)
+	assert.Check(t, is.Equal(notified.UID, pod.UID))
+	assert.Check(t, is.Equal(notified.Status.Phase, corev1.PodRunning))
+}
+
+func TestLegacySyncProviderRemainsSynchronous(t *testing.T) {
+	c := newTestController(func(cfg *PodControllerConfig) {
+		cfg.Provider = newSyncMockProvider()
+	})
+	_, ok := c.provider.(PodNotifier)
+	assert.Check(t, !ok)
+}
+
+func TestLegacySyncProviderDoesNotReportOldUIDStatus(t *testing.T) {
+	ctx := context.Background()
+	currentPod := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{
+			Namespace:         "default",
+			Name:              "nginx",
+			UID:               "current-uid",
+			CreationTimestamp: v1.NewTime(time.Now().Add(-2 * time.Minute)),
+		},
+		Spec:   newPodSpec(),
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	oldPod := currentPod.DeepCopy()
+	oldPod.UID = "old-uid"
+	oldPod.Status.Phase = corev1.PodSucceeded
+
+	podInformer := kubeinformers.NewSharedInformerFactory(fake.NewClientset(), 0).Core().V1().Pods()
+	assert.NilError(t, podInformer.Informer().GetStore().Add(currentPod))
+
+	provider := newMockProvider()
+	key, err := buildKey(oldPod)
+	assert.NilError(t, err)
+	provider.pods.Store(key, oldPod)
+
+	var notified *corev1.Pod
+	wrapper := &syncProviderWrapper{
+		PodUIDLifecycleHandler: &uidProviderWrapper{PodLifecycleHandler: provider},
+		l:                      podInformer.Lister(),
+		notify:                 func(pod *corev1.Pod) { notified = pod },
+	}
+	assert.NilError(t, wrapper.updatePodStatus(ctx, currentPod))
+	assert.Assert(t, notified != nil)
+	assert.Check(t, is.Equal(notified.UID, currentPod.UID))
+	assert.Check(t, is.Equal(notified.Status.Phase, corev1.PodFailed))
+	assert.Check(t, is.Equal(notified.Status.Reason, podStatusReasonNotFound))
+}
+
 func TestPodCreateNewPodWithNoDownwardAPIResolution(t *testing.T) {
 	svr := newTestController()
 	svr.skipDownwardAPIResolution = true
@@ -460,7 +881,7 @@ func TestPodStatusDelete(t *testing.T) {
 	podCopy := pod.DeepCopy()
 	deleteTime := v1.Time{Time: time.Now().Add(30 * time.Second)}
 	podCopy.DeletionTimestamp = &deleteTime
-	key := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
+	key := newPodUIDKey(pod).String()
 	c.knownPods.Store(key, &knownPod{lastPodStatusReceivedFromProvider: podCopy})
 
 	// test pod in provider delete
@@ -534,7 +955,7 @@ func TestUpdatePodStatusUsesKubernetesResourceVersion(t *testing.T) {
 	podFromProvider.ResourceVersion = "provider-rv"
 	podFromProvider.Status.Phase = corev1.PodRunning
 
-	key := fmt.Sprintf("%s/%s", k8sPod.Namespace, k8sPod.Name)
+	key := newPodUIDKey(k8sPod).String()
 	c.knownPods.Store(key, &knownPod{lastPodStatusReceivedFromProvider: podFromProvider})
 
 	var gotResourceVersion string
@@ -588,7 +1009,7 @@ func TestUpdatePodStatusRejectsZeroResourceVersion(t *testing.T) {
 	podFromProvider.ResourceVersion = "0"
 	podFromProvider.Status.Phase = corev1.PodRunning
 
-	key := fmt.Sprintf("%s/%s", k8sPod.Namespace, k8sPod.Name)
+	key := newPodUIDKey(k8sPod).String()
 	c.knownPods.Store(key, &knownPod{lastPodStatusReceivedFromProvider: podFromProvider})
 
 	// Reactor that mirrors the 1.34 apiserver: reject any UpdateStatus where
@@ -631,7 +1052,9 @@ func TestUpdatePodStatusRejectsZeroResourceVersion(t *testing.T) {
 func TestUpdatePodStatusFromSyncProviderKeepsMetadata(t *testing.T) {
 	ctx := context.Background()
 	c := newTestController()
-	c.provider = &syncProviderWrapper{PodLifecycleHandler: newSyncMockProvider()}
+	c.provider = &syncProviderWrapper{
+		PodUIDLifecycleHandler: &uidProviderWrapper{PodLifecycleHandler: newSyncMockProvider()},
+	}
 
 	k8sPod := &corev1.Pod{}
 	k8sPod.Namespace = "default"
@@ -652,7 +1075,7 @@ func TestUpdatePodStatusFromSyncProviderKeepsMetadata(t *testing.T) {
 	podFromProvider.Annotations = map[string]string{"controller.kubernetes.io/pod-deletion-cost": "201"}
 	podFromProvider.Status.Phase = corev1.PodRunning
 
-	key := fmt.Sprintf("%s/%s", k8sPod.Namespace, k8sPod.Name)
+	key := newPodUIDKey(k8sPod).String()
 	c.knownPods.Store(key, &knownPod{lastPodStatusReceivedFromProvider: podFromProvider})
 
 	err := c.updatePodStatus(ctx, k8sPod.DeepCopy(), key)
@@ -680,7 +1103,7 @@ func TestReCreatePodRace(t *testing.T) {
 	fk8s := &fake.Clientset{}
 	c.client = fk8s
 	c.PodController.client = fk8s.CoreV1()
-	key := fmt.Sprintf("%s/%s/%s", pod.Namespace, pod.Name, pod.UID)
+	key := newPodUIDKey(pod).String()
 	c.knownPods.Store(key, &knownPod{lastPodStatusReceivedFromProvider: podCopy})
 	c.deletePodsFromKubernetes.Enqueue(ctx, key)
 	if err := c.podsInformer.Informer().GetStore().Add(pod); err != nil {
@@ -794,7 +1217,7 @@ func TestUpdatePodStatusWithNilProviderStatus(t *testing.T) {
 	c.client = fk8s
 	c.PodController.client = fk8s.CoreV1()
 
-	key := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
+	key := newPodUIDKey(pod).String()
 
 	// Store a known pod with default values
 	// This simulates the case where a known pod exists but hasn't been fully hydrated from the provider
@@ -826,14 +1249,14 @@ func TestDeletedPodsMapCleansUpOnSyncProvider(t *testing.T) {
 	wrapper := &syncProviderWrapper{}
 	pc := &PodController{provider: wrapper, podsLister: lister}
 
-	const metaKey = "default/any-pod"
-	wrapper.deletedPods.Store(metaKey, struct{}{})
+	const key = "default/any-pod/any-uid"
+	wrapper.deletedPods.Store(key, struct{}{})
 
-	if err := pc.deletePodsFromKubernetesHandler(ctx, metaKey+"/any-uid"); err != nil {
+	if err := pc.deletePodsFromKubernetesHandler(ctx, key); err != nil {
 		t.Fatal(err)
 	}
 
-	_, stillExists := wrapper.deletedPods.Load(metaKey)
+	_, stillExists := wrapper.deletedPods.Load(key)
 	assert.Assert(t, !stillExists)
 }
 

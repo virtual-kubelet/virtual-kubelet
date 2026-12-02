@@ -79,7 +79,7 @@ func TestApplyPodStatusKeepsStatusOthersWrote(t *testing.T) {
 // writeProviderPod records podFromProvider as the provider's latest report and has the controller write it.
 func writeProviderPod(ctx context.Context, t *testing.T, c *TestController, podFromProvider *corev1.Pod) {
 	t.Helper()
-	key := podFromProvider.Namespace + "/" + podFromProvider.Name
+	key := newPodUIDKey(podFromProvider).String()
 	c.knownPods.Store(key, &knownPod{lastPodStatusReceivedFromProvider: podFromProvider})
 
 	podFromKubernetes, err := c.client.CoreV1().Pods(podFromProvider.Namespace).Get(ctx, podFromProvider.Name, metav1.GetOptions{})
