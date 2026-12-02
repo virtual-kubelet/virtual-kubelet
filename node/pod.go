@@ -520,13 +520,41 @@ func (pc *PodController) deletePodsFromKubernetesHandler(ctx context.Context, ke
 		}
 	}()
 
-	// If the pod has been deleted from API server, we don't need to do anything.
-	k8sPod, err := pc.getPodByUID(ctx, namespace, name, uid)
-	if errdefs.IsNotFound(err) {
+	k8sPod, err := pc.podsLister.Pods(namespace).Get(name)
+	if errors.IsNotFound(err) {
 		return nil
 	}
 	if err != nil {
 		span.SetStatus(err)
+		return err
+	}
+	if k8sPod.UID != uid {
+		if pc.legacyProvider {
+			return nil
+		}
+		oldPod, err := pc.provider.GetPodByUID(ctx, namespace, name, uid)
+		if errdefs.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			span.SetStatus(err)
+			return err
+		}
+		if oldPod == nil {
+			return nil
+		}
+		if oldPod.Namespace != namespace || oldPod.Name != name || oldPod.UID != uid {
+			err = fmt.Errorf("provider returned a different pod for %q with UID %q", objectName(namespace, name), uid)
+			span.SetStatus(err)
+			return err
+		}
+		err = pc.provider.DeletePod(ctx, oldPod)
+		if errdefs.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			span.SetStatus(err)
+		}
 		return err
 	}
 	if running(&k8sPod.Status) {
