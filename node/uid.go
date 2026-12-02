@@ -105,6 +105,11 @@ type uidProviderWrapper struct {
 	PodLifecycleHandler
 }
 
+type uidAsyncProviderWrapper struct {
+	*uidProviderWrapper
+	PodNotifier
+}
+
 var _ PodUIDLifecycleHandler = (*uidProviderWrapper)(nil)
 
 func (p *uidProviderWrapper) GetPodByUID(ctx context.Context, namespace, name string, uid types.UID) (*corev1.Pod, error) {

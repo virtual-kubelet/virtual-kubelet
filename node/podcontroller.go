@@ -244,7 +244,11 @@ func NewPodController(cfg PodControllerConfig) (*PodController, error) {
 	if p, ok := cfg.Provider.(PodUIDLifecycleHandler); ok {
 		provider = p
 	} else {
-		provider = &uidProviderWrapper{PodLifecycleHandler: cfg.Provider}
+		wrapped := &uidProviderWrapper{PodLifecycleHandler: cfg.Provider}
+		provider = wrapped
+		if notifier, ok := cfg.Provider.(PodNotifier); ok {
+			provider = &uidAsyncProviderWrapper{uidProviderWrapper: wrapped, PodNotifier: notifier}
+		}
 	}
 
 	pc := &PodController{

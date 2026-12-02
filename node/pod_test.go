@@ -497,6 +497,32 @@ func TestSyncProviderWrapperUsesUIDStatusLookup(t *testing.T) {
 	assert.Check(t, is.Equal(notified.UID, pod.UID))
 }
 
+func TestLegacyProviderPreservesNotifier(t *testing.T) {
+	ctx := context.Background()
+	c := newTestController()
+	provider, ok := c.provider.(asyncProvider)
+	assert.Assert(t, ok, "legacy async provider must retain PodNotifier")
+
+	var notified *corev1.Pod
+	provider.NotifyPods(ctx, func(pod *corev1.Pod) { notified = pod })
+	pod := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Namespace: "default", Name: "nginx", UID: "pod-uid"},
+		Spec:       newPodSpec(),
+	}
+	assert.NilError(t, provider.CreatePod(ctx, pod.DeepCopy()))
+	assert.Assert(t, notified != nil)
+	assert.Check(t, is.Equal(notified.UID, pod.UID))
+	assert.Check(t, is.Equal(notified.Status.Phase, corev1.PodRunning))
+}
+
+func TestLegacySyncProviderRemainsSynchronous(t *testing.T) {
+	c := newTestController(func(cfg *PodControllerConfig) {
+		cfg.Provider = newSyncMockProvider()
+	})
+	_, ok := c.provider.(PodNotifier)
+	assert.Check(t, !ok)
+}
+
 func TestLegacySyncProviderDoesNotReportOldUIDStatus(t *testing.T) {
 	ctx := context.Background()
 	currentPod := &corev1.Pod{
