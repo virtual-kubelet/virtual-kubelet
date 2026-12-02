@@ -103,6 +103,9 @@ type PodController struct {
 	// From creation to termination, knownPods is keyed by namespace/name/UID.
 	knownPods sync.Map
 
+	legacyProvider bool
+	providerLocks  keyedMutex
+
 	podEventFilterFunc PodEventFilterFunc
 
 	// ready is a channel which will be closed once the pod controller is fully up and running.
@@ -128,6 +131,42 @@ type PodController struct {
 
 	// podStatusFieldManager, if set, is the field manager pod status is written with by server-side apply.
 	podStatusFieldManager string
+}
+
+type keyedMutex struct {
+	mu    sync.Mutex
+	locks map[string]*keyedLock
+}
+
+type keyedLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func (m *keyedMutex) Lock(key string) func() {
+	m.mu.Lock()
+	if m.locks == nil {
+		m.locks = make(map[string]*keyedLock)
+	}
+	lock := m.locks[key]
+	if lock == nil {
+		lock = &keyedLock{}
+		m.locks[key] = lock
+	}
+	lock.refs++
+	m.mu.Unlock()
+
+	lock.mu.Lock()
+	return func() {
+		lock.mu.Unlock()
+
+		m.mu.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(m.locks, key)
+		}
+		m.mu.Unlock()
+	}
 }
 
 type knownPod struct {
@@ -240,6 +279,7 @@ func NewPodController(cfg PodControllerConfig) (*PodController, error) {
 		return nil, pkgerrors.Wrap(err, "could not create resource manager")
 	}
 
+	_, uidAwareProvider := cfg.Provider.(PodUIDLifecycleHandler)
 	var provider PodUIDLifecycleHandler
 	if p, ok := cfg.Provider.(PodUIDLifecycleHandler); ok {
 		provider = p
@@ -263,6 +303,7 @@ func NewPodController(cfg PodControllerConfig) (*PodController, error) {
 		podEventFilterFunc:        cfg.PodEventFilterFunc,
 		skipDownwardAPIResolution: cfg.SkipDownwardAPIResolution,
 		podStatusFieldManager:     cfg.PodStatusFieldManager,
+		legacyProvider:            !uidAwareProvider,
 	}
 
 	pc.syncPodsFromKubernetes = queue.New(cfg.SyncPodsFromKubernetesRateLimiter, "syncPodsFromKubernetes", pc.syncPodFromKubernetesHandler, cfg.SyncPodsFromKubernetesShouldRetryFunc)
@@ -348,9 +389,13 @@ func (pc *PodController) Run(ctx context.Context, podSyncWorkers int) (retErr er
 			oldPod := oldObj.(*corev1.Pod)
 			newPod := newObj.(*corev1.Pod)
 
+			ctx = span.WithField(ctx, "key", newPodUIDKey(newPod).String())
+			if pc.handlePodUIDChange(ctx, oldPod, newPod) {
+				return
+			}
+
 			// At this point we know that something in .metadata or .spec has changed, so we must proceed to sync the pod.
 			key := newPodUIDKey(newPod).String()
-			ctx = span.WithField(ctx, "key", key)
 			obj, ok := pc.knownPods.Load(key)
 			if !ok {
 				// Pods are only ever *added* to knownPods in the above AddFunc, and removed
@@ -452,7 +497,24 @@ func (pc *PodController) Run(ctx context.Context, podSyncWorkers int) (retErr er
 	return nil
 }
 
-// Ready returns a channel which gets closed once the PodController is ready to handle scheduled pods.
+func (pc *PodController) handlePodUIDChange(ctx context.Context, oldPod, newPod *corev1.Pod) bool {
+	if oldPod.UID == newPod.UID {
+		return false
+	}
+
+	oldKey := newPodUIDKey(oldPod).String()
+	newKey := newPodUIDKey(newPod).String()
+
+	pc.knownPods.Delete(oldKey)
+	pc.syncPodsFromKubernetes.Enqueue(ctx, oldKey)
+	pc.deletePodsFromKubernetes.Forget(ctx, oldKey)
+
+	pc.knownPods.Store(newKey, &knownPod{})
+	pc.syncPodsFromKubernetes.Enqueue(ctx, newKey)
+	return true
+}
+
+// Ready returns a channel which gets closed once the pod controller is ready to handle scheduled pods.
 // This channel will never close if there is an error on startup.
 // The status of this channel after shutdown is indeterminate.
 func (pc *PodController) Ready() <-chan struct{} {
@@ -533,6 +595,11 @@ func (pc *PodController) syncPodFromKubernetesHandler(ctx context.Context, key s
 		return nil
 	}
 
+	if pc.legacyProvider {
+		unlock := pc.providerLocks.Lock(objectName(podKey.Namespace, podKey.Name))
+		defer unlock()
+	}
+
 	// Get the Pod resource with this namespace/name/UID.
 	pod, err := pc.getPodByUID(ctx, podKey.Namespace, podKey.Name, podKey.UID)
 	if err != nil {
@@ -542,6 +609,14 @@ func (pc *PodController) syncPodFromKubernetesHandler(ctx context.Context, key s
 			err := pkgerrors.Wrapf(err, "failed to fetch pod with key %q from lister", key)
 			span.SetStatus(err)
 			return err
+		}
+
+		currentPod, currentErr := pc.podsLister.Pods(podKey.Namespace).Get(podKey.Name)
+		if currentErr == nil && currentPod.UID != podKey.UID {
+			return nil
+		}
+		if currentErr != nil && !errors.IsNotFound(currentErr) {
+			return currentErr
 		}
 
 		pod, err = pc.provider.GetPodByUID(ctx, podKey.Namespace, podKey.Name, podKey.UID)

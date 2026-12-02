@@ -114,13 +114,10 @@ var _ PodUIDLifecycleHandler = (*uidProviderWrapper)(nil)
 
 func (p *uidProviderWrapper) GetPodByUID(ctx context.Context, namespace, name string, uid types.UID) (*corev1.Pod, error) {
 	pod, err := p.GetPod(ctx, namespace, name)
-	if err != nil || pod == nil {
-		return pod, err
-	}
-	if pod.UID != "" && pod.UID != uid {
+	if pod != nil && pod.UID != "" && pod.UID != uid {
 		return nil, errdefs.NotFoundf("provider returned pod %q with UID %q, expected %q", objectName(namespace, name), pod.UID, uid)
 	}
-	return pod, nil
+	return pod, err
 }
 
 func (p *uidProviderWrapper) GetPodStatusByUID(ctx context.Context, namespace, name string, uid types.UID) (*corev1.PodStatus, error) {
