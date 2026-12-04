@@ -623,6 +623,79 @@ func TestUpdatePodStatusRejectsZeroResourceVersion(t *testing.T) {
 	assert.Check(t, is.Nil(err), "expected no error: fix at node/pod.go:252 should copy the Kubernetes ResourceVersion onto the provider pod before UpdateStatus")
 }
 
+// TestUpdatePodStatusKeepsKubernetesDeletionGracePeriod checks that the status of a pod the provider reports with a
+// deletion grace period of its own is written with the grace period the pod has in Kubernetes. The pods/status
+// subresource rejects a write that changes it:
+//
+//	metadata.deletionGracePeriodSeconds: Invalid value: 60: field is immutable
+func TestUpdatePodStatusKeepsKubernetesDeletionGracePeriod(t *testing.T) {
+	deletionTime := v1.NewTime(time.Now().Add(time.Minute))
+
+	testCases := []struct {
+		name string
+		// kubernetesGracePeriod is the deletion grace period of the pod in Kubernetes, nil when it is not being deleted.
+		kubernetesGracePeriod *int64
+		providerGracePeriod   *int64
+	}{
+		{
+			// The provider deleted the pod on its own, so the pod controller writes its status before deleting the pod in Kubernetes.
+			name:                "deleted by the provider",
+			providerGracePeriod: new(int64(60)),
+		},
+		{
+			// Kubernetes deleted the pod, and the provider reports the pod with a grace period of its own.
+			name:                  "deleted in Kubernetes",
+			kubernetesGracePeriod: new(int64(30)),
+			providerGracePeriod:   new(int64(0)),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			c := newTestController()
+
+			k8sPod := &corev1.Pod{}
+			k8sPod.Namespace = "default"
+			k8sPod.Name = "nginx"
+			k8sPod.ResourceVersion = "123"
+			k8sPod.Spec = newPodSpec()
+			k8sPod.Status.Phase = corev1.PodRunning
+			if tc.kubernetesGracePeriod != nil {
+				k8sPod.DeletionTimestamp = &deletionTime
+				k8sPod.DeletionGracePeriodSeconds = tc.kubernetesGracePeriod
+			}
+
+			fk8s := fake.NewClientset(k8sPod)
+			c.client = fk8s
+			c.PodController.client = fk8s.CoreV1()
+
+			podFromProvider := k8sPod.DeepCopy()
+			podFromProvider.DeletionTimestamp = &deletionTime
+			podFromProvider.DeletionGracePeriodSeconds = tc.providerGracePeriod
+			podFromProvider.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+
+			key := fmt.Sprintf("%s/%s", k8sPod.Namespace, k8sPod.Name)
+			c.knownPods.Store(key, &knownPod{lastPodStatusReceivedFromProvider: podFromProvider})
+
+			var written *corev1.Pod
+			c.client.PrependReactor("update", "pods", func(action core.Action) (handled bool, ret runtime.Object, err error) {
+				update, ok := action.(core.UpdateAction)
+				if !ok || update.GetSubresource() != "status" {
+					return false, nil, nil
+				}
+				written = update.GetObject().(*corev1.Pod).DeepCopy()
+				return false, nil, nil
+			})
+
+			assert.NilError(t, c.updatePodStatus(ctx, k8sPod.DeepCopy(), key))
+			assert.Assert(t, written != nil, "the pod status was not written")
+			assert.Check(t, is.DeepEqual(written.DeletionGracePeriodSeconds, tc.kubernetesGracePeriod))
+			assert.Check(t, is.DeepEqual(written.Status, podFromProvider.Status))
+		})
+	}
+}
+
 // TestUpdatePodStatusFromSyncProviderKeepsMetadata covers a provider that implements only
 // GetPodStatus. syncProviderWrapper puts the status it reports on a copy of the pod taken from the
 // informer before it asked, so by the time updatePodStatus writes, the pod in Kubernetes can carry
