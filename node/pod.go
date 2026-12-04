@@ -324,6 +324,11 @@ func (pc *PodController) updatePodStatus(ctx context.Context, podFromKubernetes 
 		// the pod status, and we should be the sole writers of the pod status, set the current ResourceVersion to
 		// satisfy optimistic concurrency requirements.
 		podToUpdate.ResourceVersion = podFromKubernetes.ResourceVersion
+		// The pods/status subresource rejects a write that changes metadata.deletionGracePeriodSeconds, and the provider's
+		// pod can carry a grace period of its own. A provider that deleted the pod on its own reports the one it deleted it
+		// with, which the pod in Kubernetes does not have until it is deleted there too, once its status matches the
+		// provider's. Keep the grace period Kubernetes has, or the status is never written.
+		podToUpdate.DeletionGracePeriodSeconds = podFromKubernetes.DeletionGracePeriodSeconds
 		_, err = pc.client.Pods(podFromKubernetes.Namespace).UpdateStatus(ctx, podToUpdate, metav1.UpdateOptions{})
 	}
 	if err != nil && !errors.IsNotFound(err) {
