@@ -295,6 +295,52 @@ provided [here](https://godoc.org/github.com/virtual-kubelet/virtual-kubelet/nod
 
 If you want to use HPA(Horizontal Pod Autoscaler) in your cluster, the provider should implement the `GetStatsSummary` function. Then metrics-server will be able to get the metrics of the pods on virtual-kubelet. Otherwise, you may see `No metrics for pod ` on metrics-server, which means the metrics of the pods on virtual-kubelet are not collected.
 
+#### Service account tokens
+
+Pods get their service account token from a projected volume with a
+`serviceAccountToken` source, such as the `kube-api-access-*` volume the
+ServiceAccount admission plugin adds to pods. These tokens are not stored in
+Secrets, so a provider that runs such pods has to request them from the
+[TokenRequest API](https://kubernetes.io/docs/reference/kubernetes-api/authentication-resources/token-request-v1/),
+like the kubelet does.
+
+`nodeutil.ServiceAccountTokenManager` does this for you: it requests tokens
+bound to the pod, caches them, and requests a new one once 80% of a token's
+lifetime has passed or it is 24 hours old.
+
+[godoc#ServiceAccountTokenManager](https://godoc.org/github.com/virtual-kubelet/virtual-kubelet/node/nodeutil#ServiceAccountTokenManager)
+
+```go
+	tokens := nodeutil.NewServiceAccountTokenManager(client.CoreV1())
+
+	for _, v := range pod.Spec.Volumes {
+		if v.Projected == nil {
+			continue
+		}
+		for _, source := range v.Projected.Sources {
+			if source.ServiceAccountToken == nil {
+				continue
+			}
+			tr, err := tokens.GetServiceAccountToken(ctx, pod.Namespace, pod.Spec.ServiceAccountName,
+				nodeutil.PodServiceAccountTokenRequest(pod, source.ServiceAccountToken))
+			if err != nil {
+				return err
+			}
+			// Write tr.Status.Token to source.ServiceAccountToken.Path in the volume.
+		}
+	}
+```
+
+Tokens expire, so call `GetServiceAccountToken` again periodically while the
+pod runs and update the volume with the token it returns, and call
+`DeleteServiceAccountTokens(pod.UID)` once the pod is deleted.
+
+The client needs to be allowed to `create` the `serviceaccounts/token`
+subresource. When virtual-kubelet authenticates as the node, as
+`system:node:<node-name>` in the `system:nodes` group, the
+[Node authorizer](https://kubernetes.io/docs/reference/access-authn-authz/node/)
+allows this for the service accounts of the pods bound to the node.
+
 
 ## Testing
 
