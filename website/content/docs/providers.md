@@ -95,4 +95,8 @@ You'll also likely want your provider to appear in the [list of current provider
 
 ## Testing
 
-In order to test the provider you're developing, simply run `make test` from the root of the Virtual Kubelet directory.
+Unit test your provider's own logic with `go test`, as you would any Go code.
+
+To check that your provider behaves the way Kubernetes expects, Virtual Kubelet also provides an importable [end-to-end (E2E) test suite](https://github.com/virtual-kubelet/virtual-kubelet/tree/main/test/e2e). It runs against your provider deployed in a local Kubernetes cluster, and covers listing pods, deleting pods gracefully and forcefully, creating pods that reference missing Secrets and ConfigMaps, and the stats and metrics endpoints. You can skip the tests for features your provider does not support.
+
+The test suite's [README](https://github.com/virtual-kubelet/virtual-kubelet/blob/main/test/e2e/README.md) describes how to import it, deploy your provider with [Skaffold](https://skaffold.dev/) and run it.
