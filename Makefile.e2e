@@ -17,7 +17,7 @@ skaffold.validate:
 	fi
 
 # skaffold deploys the virtual-kubelet to the Kubernetes cluster targeted by the current kubeconfig using skaffold.
-# The current context (as indicated by "kubectl config current-context") must be one of "minikube" or "docker-for-desktop".
+# The current context (as indicated by "kubectl config current-context") must be a kind context ("kind-*") or one of "minikube", "docker-desktop" or "docker-for-desktop".
 # MODE must be set to one of "dev" (default), "delete" or "run", and is used as the skaffold command to be run.
 .PHONY: skaffold
 skaffold: MODE ?= dev

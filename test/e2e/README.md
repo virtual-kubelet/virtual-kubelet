@@ -4,10 +4,11 @@ Virtual Kubelet (VK) provides an importable end-to-end (E2E) test suite containi
 
 ## Prerequisite
 
-To run the E2E test suite, three things are required:
+To run the E2E test suite, four things are required:
 
-- A local Kubernetes cluster (we have tested with [Docker for Mac](https://docs.docker.com/docker-for-mac/install/) and [Minikube](https://kubernetes.io/docs/tasks/tools/install-minikube/));
+- A local Kubernetes cluster created with [kind](https://kind.sigs.k8s.io/), [Minikube](https://minikube.sigs.k8s.io/) or [Docker Desktop](https://docs.docker.com/desktop/features/kubernetes/);
 - Your _kubeconfig_ default context points to the local Kubernetes cluster;
+- [kubectl](https://kubernetes.io/docs/tasks/tools/#kubectl);
 - [skaffold](https://skaffold.dev/docs/getting-started/#installing-skaffold)
 
 > The test suite is based on [VK 1.0](https://github.com/virtual-kubelet/virtual-kubelet/releases/tag/v1.0.0). If your VK implementation is based on legacy VK library (< v1.0.0), you will have to upgrade it to VK 1.0 using [virtual-kubelet/node-cli](https://github.com/virtual-kubelet/node-cli).
@@ -150,13 +151,17 @@ func TestEndToEnd(t *testing.T) {
 
 ## Running the Test Suite
 
-Since our CI uses Minikube, we describe below how to run E2E on top of it.
+Since our CI uses kind, we describe below how to run E2E on top of it.
 
-To create a Minikube cluster, run the following command after [installing Minikube](https://github.com/kubernetes/minikube#installation):
+To create a kind cluster, run the following command after [installing kind](https://kind.sigs.k8s.io/docs/user/quick-start/#installation):
 
 ```bash
-minikube start
+kind create cluster --name virtual-kubelet
 ```
+
+This switches your current context to `kind-virtual-kubelet`. Skaffold recognizes kind clusters and loads the image it builds into the cluster, so you do not need an image registry.
+
+Minikube and Docker Desktop clusters work too, as long as your current context is `minikube`, `docker-desktop` or `docker-for-desktop`.
 
 To run the E2E test suite, you can run the following command:
 
