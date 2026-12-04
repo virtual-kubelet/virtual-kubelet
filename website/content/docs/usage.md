@@ -25,11 +25,11 @@ and the YAML config in data/cli.yaml
 
 ## On a Kubernetes cluster {#on-k8s}
 
-It's possible to run the Virtual Kubelet as a Kubernetes Pod in a [Minikube](https://kubernetes.io/docs/setup/minikube/) or [Docker for Desktop](https://docs.docker.com/docker-for-windows/kubernetes/) Kubernetes cluster.
+It's possible to run the Virtual Kubelet as a Kubernetes Pod in a [kind](https://kind.sigs.k8s.io/), [Minikube](https://minikube.sigs.k8s.io/) or [Docker Desktop](https://docs.docker.com/desktop/features/kubernetes/) Kubernetes cluster.
 
 > At this time, automation of this deployment is supported only for the [`mock`](https://github.com/virtual-kubelet/virtual-kubelet/tree/master/cmd/virtual-kubelet/internal/provider/mock) provider.
 
-In order to deploy the Virtual Kubelet, you need to install [Skaffold](https://skaffold.dev/), a Kubernetes development tool. You also need to make sure that your current [kubectl context](https://kubernetes.io/docs/tasks/access-application-cluster/configure-access-multiple-clusters/) is either `minikube` or `docker-for-desktop` (depending on which Kubernetes platform you're using).
+In order to deploy the Virtual Kubelet, you need to install [Skaffold](https://skaffold.dev/), a Kubernetes development tool. You also need to make sure that your current [kubectl context](https://kubernetes.io/docs/tasks/access-application-cluster/configure-access-multiple-clusters/) is a kind context (`kind-<cluster name>`), `minikube`, `docker-desktop` or `docker-for-desktop` (depending on which Kubernetes platform you're using).
 
 First, clone the Virtual Kubelet repository:
 
