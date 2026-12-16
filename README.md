@@ -306,7 +306,8 @@ like the kubelet does.
 
 `nodeutil.ServiceAccountTokenManager` does this for you: it requests tokens
 bound to the pod, caches them, and requests a new one once 80% of a token's
-lifetime has passed or it is 24 hours old.
+lifetime has passed or it is 24 hours old. The maximum age can be changed with
+`nodeutil.WithServiceAccountTokenMaxAge`.
 
 [godoc#ServiceAccountTokenManager](https://godoc.org/github.com/virtual-kubelet/virtual-kubelet/node/nodeutil#ServiceAccountTokenManager)
 

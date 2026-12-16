@@ -12,14 +12,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
-	"k8s.io/utils/clock"
 )
 
+// The defaults used by a ServiceAccountTokenManager, which are the ones of the kubelet.
 const (
-	// maxServiceAccountTokenAge is the age after which a cached token is refreshed, whatever its lifetime.
-	maxServiceAccountTokenAge = 24 * time.Hour
-	// serviceAccountTokenPrunePeriod is the minimum time between two passes removing expired tokens from the cache.
-	serviceAccountTokenPrunePeriod = time.Minute
+	// DefaultServiceAccountTokenMaxAge is the age after which a cached token is refreshed, whatever its lifetime.
+	DefaultServiceAccountTokenMaxAge = 24 * time.Hour
+	// DefaultServiceAccountTokenPrunePeriod is the minimum time between two passes removing expired tokens from the cache.
+	DefaultServiceAccountTokenPrunePeriod = time.Minute
 )
 
 // ServiceAccountTokenManager requests service account tokens from the TokenRequest API and caches them until
@@ -34,32 +34,64 @@ const (
 type ServiceAccountTokenManager struct {
 	client corev1client.ServiceAccountsGetter
 
+	maxAge      time.Duration
+	prunePeriod time.Duration
+
 	mu        sync.Mutex
 	cache     map[string]*authenticationv1.TokenRequest
 	nextPrune time.Time
+}
 
-	// clock is used for testing
-	clock clock.Clock
+// ServiceAccountTokenManagerOpt is a functional option used to configure a ServiceAccountTokenManager.
+type ServiceAccountTokenManagerOpt func(*ServiceAccountTokenManager)
+
+// WithServiceAccountTokenMaxAge sets the age after which a cached token is refreshed, whatever its lifetime.
+// A token is refreshed earlier if 80% of its lifetime has passed.
+//
+// If d is not positive, DefaultServiceAccountTokenMaxAge is used.
+func WithServiceAccountTokenMaxAge(d time.Duration) ServiceAccountTokenManagerOpt {
+	return func(m *ServiceAccountTokenManager) {
+		m.maxAge = d
+	}
+}
+
+// WithServiceAccountTokenPrunePeriod sets the minimum time between two passes removing expired tokens from the cache.
+//
+// If d is not positive, DefaultServiceAccountTokenPrunePeriod is used.
+func WithServiceAccountTokenPrunePeriod(d time.Duration) ServiceAccountTokenManagerOpt {
+	return func(m *ServiceAccountTokenManager) {
+		m.prunePeriod = d
+	}
 }
 
 // NewServiceAccountTokenManager creates a ServiceAccountTokenManager which requests tokens with the passed in client.
 //
 // The client needs to be allowed to create serviceaccounts/token. The Node authorizer allows a client authenticated
 // as the node, in the system:nodes group, to do so for the service accounts of the pods bound to the node.
-func NewServiceAccountTokenManager(client corev1client.ServiceAccountsGetter) *ServiceAccountTokenManager {
-	return &ServiceAccountTokenManager{
+func NewServiceAccountTokenManager(client corev1client.ServiceAccountsGetter, opts ...ServiceAccountTokenManagerOpt) *ServiceAccountTokenManager {
+	m := &ServiceAccountTokenManager{
 		client: client,
 		cache:  make(map[string]*authenticationv1.TokenRequest),
-		clock:  clock.RealClock{},
 	}
+	for _, o := range opts {
+		o(m)
+	}
+
+	if m.maxAge <= 0 {
+		m.maxAge = DefaultServiceAccountTokenMaxAge
+	}
+	if m.prunePeriod <= 0 {
+		m.prunePeriod = DefaultServiceAccountTokenPrunePeriod
+	}
+	return m
 }
 
 // GetServiceAccountToken returns a token for the service account with the passed in namespace and name, as
 // described by the passed in token request.
 //
 // The token from an earlier call with the same namespace, name and token request is returned until 80% of its
-// lifetime has passed or it is 24 hours old, whichever comes first. After that a new token is requested and,
-// if that request fails, the cached token is returned for as long as it has not expired.
+// lifetime has passed or it reaches the maximum age, 24 hours by default, whichever comes first. After that a new
+// token is requested and, if that request fails, the cached token is returned for as long as it has not expired.
 //
 // Use PodServiceAccountTokenRequest to create the token request for a projected service account token volume source.
 func (m *ServiceAccountTokenManager) GetServiceAccountToken(ctx context.Context, namespace, name string, tr *authenticationv1.TokenRequest) (*authenticationv1.TokenRequest, error) {
@@ -75,7 +107,7 @@ func (m *ServiceAccountTokenManager) GetServiceAccountToken(ctx context.Context,
 		switch {
 		case !ok:
 			return nil, fmt.Errorf("error requesting token for service account %s/%s: %w", namespace, name, err)
-		case m.expired(cached):
+		case tokenExpired(cached):
 			return nil, fmt.Errorf("error refreshing expired token for service account %s/%s: %w", namespace, name, err)
 		default:
 			log.G(ctx).WithError(err).WithFields(log.Fields{
@@ -120,36 +152,36 @@ func (m *ServiceAccountTokenManager) set(key string, tr *authenticationv1.TokenR
 	m.cache[key] = tr
 
 	// Remove the expired tokens of pods that were deleted without calling DeleteServiceAccountTokens.
-	now := m.clock.Now()
+	now := time.Now()
 	if now.Before(m.nextPrune) {
 		return
 	}
-	m.nextPrune = now.Add(serviceAccountTokenPrunePeriod)
+	m.nextPrune = now.Add(m.prunePeriod)
 	for k, cached := range m.cache {
-		if m.expired(cached) {
+		if tokenExpired(cached) {
 			delete(m.cache, k)
 		}
 	}
 }
 
-func (m *ServiceAccountTokenManager) expired(tr *authenticationv1.TokenRequest) bool {
-	return m.clock.Now().After(tr.Status.ExpirationTimestamp.Time)
+func tokenExpired(tr *authenticationv1.TokenRequest) bool {
+	return time.Now().After(tr.Status.ExpirationTimestamp.Time)
 }
 
-// requiresRefresh returns true if the token is older than 80% of its lifetime, or older than 24 hours.
+// requiresRefresh returns true if the token is older than 80% of its lifetime, or older than the maximum age.
 func (m *ServiceAccountTokenManager) requiresRefresh(tr *authenticationv1.TokenRequest) bool {
 	if tr.Spec.ExpirationSeconds == nil {
 		// The API server always sets the lifetime of the tokens it issues.
 		// Without it, the time the token was issued is unknown, so only refresh it once it expired.
-		return m.expired(tr)
+		return tokenExpired(tr)
 	}
 
-	now := m.clock.Now()
+	now := time.Now()
 	exp := tr.Status.ExpirationTimestamp.Time
 	lifetime := time.Duration(*tr.Spec.ExpirationSeconds) * time.Second
 	iat := exp.Add(-lifetime)
 
-	if now.After(iat.Add(maxServiceAccountTokenAge)) {
+	if now.After(iat.Add(m.maxAge)) {
 		return true
 	}
 	return now.After(exp.Add(-lifetime / 5))
