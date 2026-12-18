@@ -188,7 +188,8 @@ func deleteGraceTimeEqual(old, new *int64) bool {
 	return false
 }
 
-// podShouldEnqueue checks if two pods equal according to podsEqual func and DeleteTimeStamp
+// podShouldEnqueue checks if two pods equal according to podsEqual func, DeleteTimeStamp,
+// or if a pod marked for deletion is no longer running.
 func podShouldEnqueue(oldPod, newPod *corev1.Pod) bool {
 	if !podsEqual(oldPod, newPod) {
 		return true
@@ -197,6 +198,9 @@ func podShouldEnqueue(oldPod, newPod *corev1.Pod) bool {
 		return true
 	}
 	if !oldPod.DeletionTimestamp.Equal(newPod.DeletionTimestamp) {
+		return true
+	}
+	if newPod.DeletionTimestamp != nil && !running(&newPod.Status) {
 		return true
 	}
 	return false

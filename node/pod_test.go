@@ -271,6 +271,95 @@ func TestPodShouldEnqueueGraceTimeChanged(t *testing.T) {
 	assert.Assert(t, podShouldEnqueue(p1, p2))
 }
 
+func TestPodShouldEnqueueGracefulDeletionContainersTerminated(t *testing.T) {
+	now := v1.NewTime(time.Now())
+	graceTime := int64(30)
+	p1 := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{
+			DeletionTimestamp:          &now,
+			DeletionGracePeriodSeconds: &graceTime,
+		},
+		Spec: newPodSpec(),
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name: "c1",
+					State: corev1.ContainerState{
+						Running: &corev1.ContainerStateRunning{},
+					},
+				},
+			},
+		},
+	}
+
+	p2 := p1.DeepCopy()
+	p2.Status.Phase = corev1.PodSucceeded
+	p2.Status.ContainerStatuses[0].State = corev1.ContainerState{
+		Terminated: &corev1.ContainerStateTerminated{},
+	}
+	assert.Assert(t, podShouldEnqueue(p1, p2))
+}
+
+func TestPodShouldNotEnqueueGracefulDeletionStillRunning(t *testing.T) {
+	now := v1.NewTime(time.Now())
+	graceTime := int64(30)
+	p1 := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{
+			DeletionTimestamp:          &now,
+			DeletionGracePeriodSeconds: &graceTime,
+		},
+		Spec: newPodSpec(),
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name: "c1",
+					State: corev1.ContainerState{
+						Running: &corev1.ContainerStateRunning{},
+					},
+				},
+				{
+					Name: "c2",
+					State: corev1.ContainerState{
+						Running: &corev1.ContainerStateRunning{},
+					},
+				},
+			},
+		},
+	}
+
+	p2 := p1.DeepCopy()
+	p2.Status.ContainerStatuses[0].State = corev1.ContainerState{
+		Terminated: &corev1.ContainerStateTerminated{},
+	}
+	assert.Assert(t, !podShouldEnqueue(p1, p2))
+}
+
+func TestPodShouldNotEnqueueDifferentStatusContainersTerminated(t *testing.T) {
+	p1 := &corev1.Pod{
+		Spec: newPodSpec(),
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name: "c1",
+					State: corev1.ContainerState{
+						Running: &corev1.ContainerStateRunning{},
+					},
+				},
+			},
+		},
+	}
+
+	p2 := p1.DeepCopy()
+	p2.Status.Phase = corev1.PodSucceeded
+	p2.Status.ContainerStatuses[0].State = corev1.ContainerState{
+		Terminated: &corev1.ContainerStateTerminated{},
+	}
+	assert.Assert(t, !podShouldEnqueue(p1, p2))
+}
+
 func TestPodCreateNewPod(t *testing.T) {
 	svr := newTestController()
 
