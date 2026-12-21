@@ -539,10 +539,23 @@ func podFieldSelectorRuntimeValue(fs *corev1.ObjectFieldSelector, pod *corev1.Po
 		return flattenPodIPs(pod.Status.PodIPs), nil
 	case "status.hostIP":
 		return pod.Status.HostIP, nil
+	case "status.hostIPs":
+		return flattenHostIPs(pod.Status.HostIPs), nil
 	case "status.phase":
 		return string(pod.Status.Phase), nil
 	}
 	return ExtractFieldPathAsString(pod, internalFieldPath)
+}
+
+func flattenHostIPs(hostIPs []corev1.HostIP) string {
+	if len(hostIPs) == 0 {
+		return ""
+	}
+	ips := make([]string, 0, len(hostIPs))
+	for _, hostIP := range hostIPs {
+		ips = append(ips, hostIP.IP)
+	}
+	return strings.Join(ips, ",")
 }
 
 func flattenPodIPs(podIPs []corev1.PodIP) string {
