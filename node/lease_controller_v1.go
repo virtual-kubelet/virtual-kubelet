@@ -182,7 +182,6 @@ func (c *leaseController) backoffEnsureLease(ctx context.Context, node *corev1.N
 		sleep = minDuration(2*sleep, maxBackoff)
 		log.G(ctx).WithError(err).Errorf("failed to ensure node lease exists, will retry in %v", sleep)
 		// backoff wait
-		c.clock.Sleep(sleep)
 		timer := c.clock.NewTimer(sleep)
 		defer timer.Stop()
 		select {
