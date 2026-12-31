@@ -13,7 +13,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	corev1listers "k8s.io/client-go/listers/core/v1"
-	"k8s.io/client-go/tools/cache"
 )
 
 const (
@@ -26,16 +25,16 @@ const (
 	containerStatusTerminatedMessage = "Container was terminated. The exit code may not reflect the real exit code"
 )
 
-// syncProviderWrapper wraps a PodLifecycleHandler to give it async-like pod status notification behavior.
+// syncProviderWrapper wraps a provider to give it async-like pod status notification behavior.
 type syncProviderWrapper struct {
-	PodLifecycleHandler
+	PodUIDLifecycleHandler
 	notify func(*corev1.Pod)
 	l      corev1listers.PodLister
 
 	// deletedPods makes sure we don't set the "NotFound" status
 	// for pods which have been requested to be deleted.
 	// This is needed for our loop which just grabs pod statuses every 5 seconds.
-	// Keys are "namespace/name"; values are struct{}{} (existence only).
+	// Keys are "namespace/name/uid"; values are struct{}{} (existence only).
 	deletedPods sync.Map
 }
 
@@ -55,13 +54,10 @@ func (p *syncProviderWrapper) _deletePodKey(ctx context.Context, key string) {
 
 func (p *syncProviderWrapper) DeletePod(ctx context.Context, pod *corev1.Pod) error {
 	log.G(ctx).Debug("syncProviderWrappper.DeletePod")
-	key, err := cache.MetaNamespaceKeyFunc(pod)
-	if err != nil {
-		return err
-	}
+	key := newPodUIDKey(pod).String()
 
 	p.deletedPods.Store(key, struct{}{})
-	if err := p.PodLifecycleHandler.DeletePod(ctx, pod.DeepCopy()); err != nil {
+	if err := p.PodUIDLifecycleHandler.DeletePod(ctx, pod.DeepCopy()); err != nil {
 		log.G(ctx).WithField("key", key).WithError(err).Debug("Removed key from deleted pods cache")
 		// We aren't going to actually delete the pod from the provider since there is an error so delete it from our cache,
 		// otherwise we could end up leaking pods in our deletion cache.
@@ -159,7 +155,7 @@ func (p *syncProviderWrapper) updatePodStatus(ctx context.Context, podFromKubern
 	ctx = addPodAttributes(ctx, span, podFromKubernetes)
 
 	var statusErr error
-	podStatus, err := p.GetPodStatus(ctx, podFromKubernetes.Namespace, podFromKubernetes.Name)
+	podStatus, err := p.GetPodStatusByUID(ctx, podFromKubernetes.Namespace, podFromKubernetes.Name, podFromKubernetes.UID)
 	if err != nil {
 		if !errdefs.IsNotFound(err) {
 			span.SetStatus(err)
@@ -174,11 +170,7 @@ func (p *syncProviderWrapper) updatePodStatus(ctx context.Context, podFromKubern
 		return nil
 	}
 
-	key, err := cache.MetaNamespaceKeyFunc(podFromKubernetes)
-	if err != nil {
-		span.SetStatus(err)
-		return err
-	}
+	key := newPodUIDKey(podFromKubernetes).String()
 
 	if _, exists := p.deletedPods.Load(key); exists {
 		log.G(ctx).Debug("pod is in known deleted state, ignoring")
