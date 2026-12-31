@@ -1453,6 +1453,15 @@ func TestPopulatePodWithStatusFieldRef(t *testing.T) {
 							},
 						},
 						{
+							Name: "HOST_IPS",
+							ValueFrom: &corev1.EnvVarSource{
+								FieldRef: &corev1.ObjectFieldSelector{
+									APIVersion: "v1",
+									FieldPath:  "status.hostIPs",
+								},
+							},
+						},
+						{
 							Name: "POD_PHASE",
 							ValueFrom: &corev1.EnvVarSource{
 								FieldRef: &corev1.ObjectFieldSelector{
@@ -1485,10 +1494,11 @@ func TestPopulatePodWithStatusFieldRef(t *testing.T) {
 			EnableServiceLinks: &bFalse,
 		},
 		Status: corev1.PodStatus{
-			PodIP:  "10.0.0.1",
-			PodIPs: []corev1.PodIP{{IP: "10.0.0.1"}, {IP: "fd00::1"}},
-			HostIP: "192.168.1.1",
-			Phase:  corev1.PodRunning,
+			PodIP:   "10.0.0.1",
+			PodIPs:  []corev1.PodIP{{IP: "10.0.0.1"}, {IP: "fd00::1"}},
+			HostIP:  "192.168.1.1",
+			HostIPs: []corev1.HostIP{{IP: "192.168.1.1"}, {IP: "fd00::ff"}},
+			Phase:   corev1.PodRunning,
 		},
 	}
 
@@ -1497,6 +1507,7 @@ func TestPopulatePodWithStatusFieldRef(t *testing.T) {
 
 	assert.Check(t, is.DeepEqual(pod.Spec.Containers[0].Env, []corev1.EnvVar{
 		{Name: "HOST_IP", Value: "192.168.1.1"},
+		{Name: "HOST_IPS", Value: "192.168.1.1,fd00::ff"},
 		{Name: "POD_IP", Value: "10.0.0.1"},
 		{Name: "POD_IPS", Value: "10.0.0.1,fd00::1"},
 		{Name: "POD_PHASE", Value: "Running"},
