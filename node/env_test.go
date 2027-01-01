@@ -49,6 +49,7 @@ func TestEnvtest(t *testing.T) {
 	t.Run("E2EPodStatusUpdate", wrapE2ETest(ctx, env, testPodStatusUpdate))
 	t.Run("E2EPodStatusUpdateFromSyncProviderKeepsMetadata", wrapE2ETest(ctx, env, testSyncProviderPodStatusUpdateKeepsMetadata))
 	t.Run("E2EPodStatusApplyKeepsStatusOthersWrote", wrapE2ETest(ctx, env, testPodStatusApplyKeepsStatusOthersWrote))
+	t.Run("E2EPodDeletedByProviderIsDeleted", wrapE2ETest(ctx, env, testPodDeletedByProviderIsDeleted))
 }
 
 func kubernetesNameForTest(t *testing.T) string {
@@ -349,4 +350,66 @@ func testPodStatusApplyKeepsStatusOthersWrote(ctx context.Context, t *testing.T,
 			{Name: "gpu", ResourceClaimName: new(p.Name + "-gpu")},
 		}), "the pod controller's status write removed status.resourceClaimStatuses")
 	}, withPodStatusFieldManager))
+}
+
+// testPodDeletedByProviderIsDeleted has the provider delete a running pod on its own, with a deletion grace period, as
+// a provider whose pods can be evicted does, and checks that the pod controller deletes the pod in Kubernetes.
+//
+// The pod controller first writes the status the provider reports for the pod, and deletes the pod once its status in
+// Kubernetes matches that report. The pods/status subresource rejects a write that changes
+// metadata.deletionGracePeriodSeconds, so writing the provider's pod as it is would fail on every attempt, and the pod
+// would never be deleted.
+func testPodDeletedByProviderIsDeleted(ctx context.Context, t *testing.T, env *envtest.Environment) {
+	provider := newMockProvider()
+
+	clientset, err := kubernetes.NewForConfig(env.Config)
+	assert.NilError(t, err)
+	pods := clientset.CoreV1().Pods(testNamespace)
+
+	assert.NilError(t, wireUpSystemWithClient(ctx, provider, clientset, func(ctx context.Context, s *system) {
+		p := newPod(forRealAPIServer, nameBasedOnTest(t))
+		_, err := pods.Create(ctx, p, metav1.CreateOptions{})
+		assert.NilError(t, err)
+		assert.NilError(t, s.start(ctx))
+
+		var serverPod *corev1.Pod
+		err = wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, time.Minute, true, func(ctx context.Context) (bool, error) {
+			serverPod, err = pods.Get(ctx, p.Name, metav1.GetOptions{})
+			return err == nil && serverPod.Status.Phase == corev1.PodRunning, err
+		})
+		assert.NilError(t, err, "the pod never ran")
+
+		key, err := buildKey(p)
+		assert.NilError(t, err)
+		stored, ok := provider.pods.Load(key)
+		assert.Assert(t, ok, "the provider does not know the pod")
+		deleted := stored.(*corev1.Pod).DeepCopy()
+		deleted.DeletionTimestamp = &metav1.Time{Time: time.Now().Add(time.Minute)}
+		deleted.DeletionGracePeriodSeconds = new(int64(60))
+		// Start from the status Kubernetes has, so it matches the report exactly once written.
+		deleted.Status = *serverPod.Status.DeepCopy()
+		deleted.Status.Conditions = append(deleted.Status.Conditions, corev1.PodCondition{Type: "example.com/Terminating", Status: corev1.ConditionTrue})
+		provider.notifier(deleted)
+
+		err = wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
+			serverPod, err = pods.Get(ctx, p.Name, metav1.GetOptions{})
+			return err == nil && conditionStatuses(serverPod)["example.com/Terminating"] == corev1.ConditionTrue, err
+		})
+		assert.NilError(t, err, "the pod controller never wrote the status of the pod the provider deleted")
+		assert.Check(t, is.Nil(serverPod.DeletionGracePeriodSeconds))
+
+		// The provider reports the pod again, now that its status in Kubernetes matches.
+		deleted = deleted.DeepCopy()
+		deleted.Annotations = map[string]string{"example.com/reported": "again"}
+		provider.notifier(deleted)
+
+		err = wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
+			serverPod, err = pods.Get(ctx, p.Name, metav1.GetOptions{})
+			if errors.IsNotFound(err) {
+				return true, nil
+			}
+			return err == nil && serverPod.DeletionTimestamp != nil, err
+		})
+		assert.NilError(t, err, "the pod controller never deleted the pod the provider deleted")
+	}))
 }
